@@ -1,61 +1,149 @@
 const { Resend } = require('resend');
+const pino = require('pino');
 
-let resendClient = null;
-if (process.env.RESEND_API_KEY) {
-  resendClient = new Resend(process.env.RESEND_API_KEY);
+const defaultLogger = pino({
+  level:
+    process.env.NODE_ENV === 'test'
+      ? 'silent'
+      : process.env.LOG_LEVEL || 'info',
+});
+
+const RESEND_FACTORY_SYMBOL = Symbol.for('brandcheck.resendFactory');
+
+function getResendFactory() {
+  return globalThis[RESEND_FACTORY_SYMBOL] || ((apiKey) => new Resend(apiKey));
 }
 
-async function sendInvitationEmail({ to, workspaceName, role, inviteUrl }) {
+function setResendFactory(factory) {
+  if (factory) {
+    globalThis[RESEND_FACTORY_SYMBOL] = factory;
+  } else {
+    delete globalThis[RESEND_FACTORY_SYMBOL];
+  }
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function sendInvitationEmail({
+  to,
+  workspaceName,
+  inviterName,
+  role,
+  inviteLink,
+  expiresAt,
+  logger = defaultLogger,
+}) {
+  const apiKey = process.env.RESEND_API_KEY;
+  if (!apiKey || !apiKey.trim()) {
+    const reason = 'RESEND_API_KEY is not configured';
+    logger.warn(
+      { to, workspaceName, role, messageId: null, reason },
+      'Invitation email could not be sent'
+    );
+    return { state: 'failed', reason };
+  }
+
   const from =
     process.env.MAIL_FROM ||
     process.env.EMAIL_FROM ||
     'BrandCheck <onboarding@resend.dev>';
-  const subject = `You've been invited to join ${workspaceName} on BrandCheck`;
+  const safeWorkspace = escapeHtml(workspaceName || 'BrandCheck Workspace');
+  const safeInviter = escapeHtml(inviterName || 'a workspace admin');
+  const safeRole = escapeHtml(role);
+  const safeLink = escapeHtml(inviteLink);
+  const expiryText = expiresAt
+    ? new Date(expiresAt).toUTCString()
+    : '7 days from issue';
+
+  const subject = `You've been invited to join ${workspaceName || 'BrandCheck Workspace'} on BrandCheck`;
   const html = `
-    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px;">
-      <h2 style="color: #1e1b4b; margin-bottom: 16px;">Join ${workspaceName} on BrandCheck</h2>
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; color: #0f140f;">
+      <h2 style="margin-bottom: 16px;">Join ${safeWorkspace} on BrandCheck</h2>
       <p style="color: #334155; font-size: 15px; line-height: 24px;">
-        You have been invited to join <strong>${workspaceName}</strong> as a <strong>${role}</strong>.
+        <strong>${safeInviter}</strong> invited you to join <strong>${safeWorkspace}</strong> as a <strong>${safeRole}</strong>.
       </p>
-      <div style="margin: 32px 0;">
-        <a href="${inviteUrl}" style="background-color: #4f46e5; color: #ffffff; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-weight: 600; display: inline-block;">
+      <div style="margin: 28px 0;">
+        <a href="${safeLink}" style="background-color: #0f140f; color: #d4ff32; padding: 12px 24px; border-radius: 10px; text-decoration: none; font-weight: 700; display: inline-block;">
           Accept Invitation
         </a>
       </div>
       <p style="color: #64748b; font-size: 13px; line-height: 20px;">
         Or copy and paste this URL into your browser:<br />
-        <a href="${inviteUrl}" style="color: #4f46e5;">${inviteUrl}</a>
+        <a href="${safeLink}" style="color: #0f140f;">${safeLink}</a>
       </p>
-      <p style="color: #94a3b8; font-size: 12px; margin-top: 32px;">
-        This invitation will expire in 7 days. If you weren't expecting this invitation, you can safely ignore this email.
+      <p style="color: #64748b; font-size: 12px; margin-top: 28px;">
+        Expires on: ${escapeHtml(expiryText)}. If you were not expecting this invitation, you can safely ignore this email.
       </p>
     </div>
   `;
-
-  if (!resendClient) {
-    console.log('[Email Service - Mock / Local Dev]');
-    console.log(`To: ${to}`);
-    console.log(`Subject: ${subject}`);
-    console.log(`Invite URL: ${inviteUrl}`);
-    return { success: true, simulated: true };
-  }
+  const text = `${inviterName || 'A workspace admin'} invited you to join ${workspaceName || 'BrandCheck Workspace'} as a ${role}.\n\nAccept invitation: ${inviteLink}\n\nExpires on: ${expiryText}`;
 
   try {
-    const response = await resendClient.emails.send({
+    const client = getResendFactory()(apiKey.trim());
+    const result = await client.emails.send({
       from,
       to,
       subject,
       html,
+      text,
     });
-    return { success: true, data: response };
+
+    if (result?.error) {
+      const rawMessage = result.error.message || '';
+      const reason = rawMessage.toLowerCase().includes('only send testing emails')
+        ? 'Sender domain not verified for external recipients'
+        : rawMessage || 'Resend rejected the invitation email';
+      const messageId = result?.data?.id || null;
+      logger.error(
+        {
+          to,
+          workspaceName,
+          role,
+          messageId,
+          resendError: {
+            name: result.error.name,
+            message: result.error.message,
+            statusCode: result.error.statusCode,
+          },
+        },
+        'Failed to send invitation email via Resend'
+      );
+      return { state: 'failed', reason };
+    }
+
+    const messageId = result?.data?.id || result?.id || null;
+    logger.info(
+      { to, workspaceName, role, messageId },
+      'Invitation email sent via Resend'
+    );
+    return { state: 'sent', messageId };
   } catch (error) {
-    console.error('Failed to send invitation email via Resend:', error.message);
-    // Don't crash the invitation flow if email delivery fails in development/testing
-    return { success: false, error: error.message };
+    const reason = error?.message || 'Email delivery failed';
+    logger.error(
+      {
+        to,
+        workspaceName,
+        role,
+        messageId: null,
+        resendError: {
+          name: error?.name,
+          message: error?.message,
+        },
+      },
+      'Failed to send invitation email via Resend'
+    );
+    return { state: 'failed', reason };
   }
 }
 
 module.exports = {
   sendInvitationEmail,
+  setResendFactory,
 };
-

@@ -327,7 +327,7 @@ describe('Step 7: Master Auth & Workspaces Integration Test Suite (7 Mandatory A
         role: 'REVIEWER',
       });
     expect(inviteRes.status).toBe(201);
-    const rawToken = new URL(inviteRes.body.inviteUrl).searchParams.get('token');
+    const rawToken = new URL(inviteRes.body.inviteLink).searchParams.get('token');
 
     // First acceptance (should succeed)
     const accept1 = await request(app)

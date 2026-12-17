@@ -1,35 +1,55 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  beforeAll,
+  afterAll,
+  afterEach,
+  vi,
+} from 'vitest';
+import express from 'express';
 import request from 'supertest';
 import bcrypt from 'bcryptjs';
+import { setTimeout as delay } from 'node:timers/promises';
 import app from '../src/app';
 import prisma from '../src/lib/prisma';
 import { hashToken } from '../src/lib/tokens';
+import { setResendFactory } from '../src/lib/email';
+import { createInvitationLimiter } from '../src/routes/invitationRoutes';
 
-describe('Step 6: Invitations and Members Endpoints', () => {
+describe('Invitations & Members Endpoints', () => {
   const uniqueId = Date.now();
+  const originalResendKey = process.env.RESEND_API_KEY;
+  const originalMailFrom = process.env.MAIL_FROM;
+  const originalFrontendUrl = process.env.FRONTEND_URL;
+  const originalNodeEnv = process.env.NODE_ENV;
+
   let adminAUser, adminAToken, workspaceA;
   let creatorAUser, creatorAToken;
-  let adminBUser, adminBToken, workspaceB;
+  let adminBUser, adminBToken;
+
+  const cleanupTestData = async () => {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        // Run sequentially because TEST_DATABASE_URL may enforce connection_limit=1
+        await prisma.user.deleteMany({
+          where: { email: { contains: 'step6-' } },
+        });
+        await prisma.workspace.deleteMany({
+          where: { name: { contains: 'Step6-WS-' } },
+        });
+        return;
+      } catch (err) {
+        if (attempt === 3) throw err;
+        await prisma.$disconnect().catch(() => {});
+        await delay(2500);
+      }
+    }
+  };
 
   beforeAll(async () => {
-    // Clean up any lingering records
-    await prisma.membership.deleteMany({
-      where: { user: { email: { contains: 'step6-' } } },
-    });
-    await prisma.refreshToken.deleteMany({
-      where: { user: { email: { contains: 'step6-' } } },
-    });
-    await prisma.invitation.deleteMany({
-      where: { email: { contains: 'step6-' } },
-    });
-    await prisma.user.deleteMany({
-      where: { email: { contains: 'step6-' } },
-    });
-    await prisma.workspace.deleteMany({
-      where: { name: { contains: 'Step6-WS-' } },
-    });
+    await cleanupTestData();
 
-    // Create Admin A & Workspace A via signup endpoint
     const signupARes = await request(app).post('/api/auth/signup').send({
       name: 'Admin A User',
       email: `step6-admin-a-${uniqueId}@brandcheck.io`,
@@ -41,7 +61,6 @@ describe('Step 6: Invitations and Members Endpoints', () => {
     adminAToken = signupARes.body.accessToken;
     workspaceA = signupARes.body.workspace;
 
-    // Create Admin B & Workspace B via signup endpoint (for multi-tenant checks)
     const signupBRes = await request(app).post('/api/auth/signup').send({
       name: 'Admin B User',
       email: `step6-admin-b-${uniqueId}@brandcheck.io`,
@@ -51,9 +70,7 @@ describe('Step 6: Invitations and Members Endpoints', () => {
     expect(signupBRes.status).toBe(201);
     adminBUser = signupBRes.body.user;
     adminBToken = signupBRes.body.accessToken;
-    workspaceB = signupBRes.body.workspace;
 
-    // Create a Creator user in Workspace A
     creatorAUser = await prisma.user.create({
       data: {
         name: 'Creator A User',
@@ -69,34 +86,50 @@ describe('Step 6: Invitations and Members Endpoints', () => {
       },
     });
 
-    // Login Creator A to get access token
     const loginCreatorRes = await request(app).post('/api/auth/login').send({
       email: creatorAUser.email,
       password: 'CreatorPass123!',
     });
     creatorAToken = loginCreatorRes.body.accessToken;
+  }, 60000);
+
+  afterEach(() => {
+    setResendFactory(null);
+    if (originalResendKey === undefined) {
+      delete process.env.RESEND_API_KEY;
+    } else {
+      process.env.RESEND_API_KEY = originalResendKey;
+    }
+    if (originalMailFrom === undefined) {
+      delete process.env.MAIL_FROM;
+    } else {
+      process.env.MAIL_FROM = originalMailFrom;
+    }
+    if (originalFrontendUrl === undefined) {
+      delete process.env.FRONTEND_URL;
+    } else {
+      process.env.FRONTEND_URL = originalFrontendUrl;
+    }
+    process.env.NODE_ENV = originalNodeEnv;
   });
 
   afterAll(async () => {
-    await prisma.membership.deleteMany({
-      where: { user: { email: { contains: 'step6-' } } },
-    });
-    await prisma.refreshToken.deleteMany({
-      where: { user: { email: { contains: 'step6-' } } },
-    });
-    await prisma.invitation.deleteMany({
-      where: { email: { contains: 'step6-' } },
-    });
-    await prisma.user.deleteMany({
-      where: { email: { contains: 'step6-' } },
-    });
-    await prisma.workspace.deleteMany({
-      where: { name: { contains: 'Step6-WS-' } },
-    });
-  });
+    await cleanupTestData();
+  }, 60000);
 
   describe('POST /api/invitations', () => {
-    it('Admin can create invitation for CREATOR role, returning inviteUrl without leaking tokenHash', async () => {
+    it('always returns inviteLink & emailStatus "sent" via mocked Resend, even in production, and writes AuditEvent', async () => {
+      process.env.NODE_ENV = 'production';
+      process.env.RESEND_API_KEY = 're_test_mock_key';
+      process.env.MAIL_FROM = 'BrandCheck <noreply@brandcheck.example>';
+      process.env.FRONTEND_URL = 'https://brandcheck.example';
+
+      const sendMock = vi.fn().mockResolvedValue({
+        data: { id: 're_msg_12345' },
+        error: null,
+      });
+      setResendFactory(() => ({ emails: { send: sendMock } }));
+
       const inviteEmail = `step6-invited-creator-${uniqueId}@brandcheck.io`;
       const res = await request(app)
         .post('/api/invitations')
@@ -110,19 +143,132 @@ describe('Step 6: Invitations and Members Endpoints', () => {
       expect(res.body.invitation).toBeDefined();
       expect(res.body.invitation.email).toBe(inviteEmail);
       expect(res.body.invitation.role).toBe('CREATOR');
-      expect(res.body.invitation.tokenHash).toBeUndefined(); // Never expose tokenHash
-      expect(res.body.inviteUrl).toBeDefined();
-      expect(res.body.inviteUrl).toContain('token=');
+      expect(res.body.invitation.tokenHash).toBeUndefined();
 
-      // Verify token in DB is hashed
-      const rawToken = new URL(res.body.inviteUrl).searchParams.get('token');
-      expect(rawToken).toBeDefined();
+      expect(res.body.inviteLink).toBeDefined();
+      expect(res.body.inviteLink.startsWith('https://brandcheck.example/accept-invitation?token=')).toBe(true);
+      expect(res.body.emailStatus).toEqual({
+        state: 'sent',
+        messageId: 're_msg_12345',
+      });
+
+      // Verify Resend received workspace name, inviter name, role, link, and expiry
+      expect(sendMock).toHaveBeenCalledTimes(1);
+      const emailArgs = sendMock.mock.calls[0][0];
+      expect(emailArgs.from).toBe('BrandCheck <noreply@brandcheck.example>');
+      expect(emailArgs.to).toBe(inviteEmail);
+      expect(emailArgs.html).toContain(workspaceA.name);
+      expect(emailArgs.html).toContain('Admin A User');
+      expect(emailArgs.html).toContain('CREATOR');
+      expect(emailArgs.html).toContain(res.body.inviteLink);
+      expect(emailArgs.html).toContain('Expires on:');
+
+      // Verify 32-byte raw token is stored only as sha256 hash
+      const rawToken = new URL(res.body.inviteLink).searchParams.get('token');
+      expect(rawToken).toHaveLength(64);
       const dbInvite = await prisma.invitation.findUnique({
         where: { tokenHash: hashToken(rawToken) },
       });
       expect(dbInvite).not.toBeNull();
       expect(dbInvite.email).toBe(inviteEmail);
       expect(dbInvite.workspaceId).toBe(workspaceA.id);
+
+      // Verify AuditEvent invitation.created was written
+      const createdAudit = await prisma.auditEvent.findFirst({
+        where: {
+          workspaceId: workspaceA.id,
+          entityId: dbInvite.id,
+          action: 'invitation.created',
+        },
+      });
+      expect(createdAudit).not.toBeNull();
+      expect(createdAudit.actorId).toBe(adminAUser.id);
+    });
+
+    it('still returns inviteLink and emailStatus "failed" when Resend fails, keeping invitation valid', async () => {
+      process.env.RESEND_API_KEY = 're_test_mock_fail';
+      process.env.FRONTEND_URL = 'http://localhost:5173';
+
+      const sendMock = vi.fn().mockResolvedValue({
+        data: null,
+        error: {
+          name: 'validation_error',
+          message: 'Domain is not verified',
+          statusCode: 403,
+        },
+      });
+      setResendFactory(() => ({ emails: { send: sendMock } }));
+
+      const inviteEmail = `step6-resend-fail-${uniqueId}@brandcheck.io`;
+      const res = await request(app)
+        .post('/api/invitations')
+        .set('Authorization', `Bearer ${adminAToken}`)
+        .send({
+          email: inviteEmail,
+          role: 'REVIEWER',
+        });
+
+      expect(res.status).toBe(201);
+      expect(res.body.inviteLink).toContain('/accept-invitation?token=');
+      expect(res.body.emailStatus).toEqual({
+        state: 'failed',
+        reason: 'Domain is not verified',
+      });
+
+      const rawToken = new URL(res.body.inviteLink).searchParams.get('token');
+      const dbInvite = await prisma.invitation.findUnique({
+        where: { tokenHash: hashToken(rawToken) },
+      });
+      expect(dbInvite).not.toBeNull();
+      expect(dbInvite.acceptedAt).toBeNull();
+    });
+
+    it('sanitizes Resend testing-mode error reason while keeping invitation valid', async () => {
+      process.env.RESEND_API_KEY = 're_test_mock_sandbox';
+      const sendMock = vi.fn().mockResolvedValue({
+        data: null,
+        error: {
+          name: 'validation_error',
+          message:
+            'You can only send testing emails to your own email address (owner@example.com). To send emails to other recipients, please verify a domain at resend.com/domains.',
+          statusCode: 403,
+        },
+      });
+      setResendFactory(() => ({ emails: { send: sendMock } }));
+
+      const inviteEmail = `step6-resend-sandbox-${uniqueId}@brandcheck.io`;
+      const res = await request(app)
+        .post('/api/invitations')
+        .set('Authorization', `Bearer ${adminAToken}`)
+        .send({
+          email: inviteEmail,
+          role: 'CREATOR',
+        });
+
+      expect(res.status).toBe(201);
+      expect(res.body.inviteLink).toContain('/accept-invitation?token=');
+      expect(res.body.emailStatus).toEqual({
+        state: 'failed',
+        reason: 'Sender domain not verified for external recipients',
+      });
+    });
+
+    it('still returns inviteLink and emailStatus "failed" when RESEND_API_KEY is missing', async () => {
+      delete process.env.RESEND_API_KEY;
+
+      const inviteEmail = `step6-no-key-${uniqueId}@brandcheck.io`;
+      const res = await request(app)
+        .post('/api/invitations')
+        .set('Authorization', `Bearer ${adminAToken}`)
+        .send({
+          email: inviteEmail,
+          role: 'CREATOR',
+        });
+
+      expect(res.status).toBe(201);
+      expect(res.body.inviteLink).toContain('/accept-invitation?token=');
+      expect(res.body.emailStatus.state).toBe('failed');
+      expect(res.body.emailStatus.reason).toBeTruthy();
     });
 
     it('CREATOR role is denied 403 FORBIDDEN when attempting to create invitation', async () => {
@@ -157,6 +303,7 @@ describe('Step 6: Invitations and Members Endpoints', () => {
     });
 
     it('replaces previous pending invitation if re-invited', async () => {
+      delete process.env.RESEND_API_KEY;
       const targetEmail = `step6-reinvite-${uniqueId}@brandcheck.io`;
 
       const res1 = await request(app)
@@ -171,7 +318,6 @@ describe('Step 6: Invitations and Members Endpoints', () => {
         .send({ email: targetEmail, role: 'REVIEWER' });
       expect(res2.status).toBe(201);
 
-      // Verify only 1 pending invitation exists for targetEmail in workspaceA
       const activeInvites = await prisma.invitation.findMany({
         where: { email: targetEmail, workspaceId: workspaceA.id, acceptedAt: null },
       });
@@ -181,8 +327,8 @@ describe('Step 6: Invitations and Members Endpoints', () => {
   });
 
   describe('GET /api/invitations & Multi-Tenant Isolation', () => {
-    it('Admin A sees only pending invitations for Workspace A, not Workspace B', async () => {
-      // Create invite in Workspace B
+    it('Workspace B invitations cannot be seen by Workspace A Admin', async () => {
+      delete process.env.RESEND_API_KEY;
       const resB = await request(app)
         .post('/api/invitations')
         .set('Authorization', `Bearer ${adminBToken}`)
@@ -192,7 +338,6 @@ describe('Step 6: Invitations and Members Endpoints', () => {
         });
       expect(resB.status).toBe(201);
 
-      // Admin A queries invitations
       const resA = await request(app)
         .get('/api/invitations')
         .set('Authorization', `Bearer ${adminAToken}`);
@@ -200,13 +345,11 @@ describe('Step 6: Invitations and Members Endpoints', () => {
       expect(resA.status).toBe(200);
       expect(Array.isArray(resA.body)).toBe(true);
 
-      // Verify no invitations from Workspace B appear in Workspace A's list
       const hasWorkspaceBInvite = resA.body.some(
         (inv) => inv.email === `step6-ws-b-invite-${uniqueId}@brandcheck.io`
       );
       expect(hasWorkspaceBInvite).toBe(false);
 
-      // Verify tokenHash is never exposed in list items
       for (const inv of resA.body) {
         expect(inv.tokenHash).toBeUndefined();
       }
@@ -221,8 +364,9 @@ describe('Step 6: Invitations and Members Endpoints', () => {
     });
   });
 
-  describe('POST /api/invitations/accept (Public endpoint)', () => {
-    it('new user accepts invite, creates account, joins workspace, sets cookie and accessToken', async () => {
+  describe('GET /api/invitations/preview & POST /api/invitations/accept', () => {
+    it('preview returns only workspaceName, role, email; accept joins Admin workspace without creating a new workspace and writes AuditEvent', async () => {
+      delete process.env.RESEND_API_KEY;
       const inviteEmail = `step6-accept-new-${uniqueId}@brandcheck.io`;
       const inviteRes = await request(app)
         .post('/api/invitations')
@@ -232,16 +376,26 @@ describe('Step 6: Invitations and Members Endpoints', () => {
           role: 'REVIEWER',
         });
       expect(inviteRes.status).toBe(201);
-      const rawToken = new URL(inviteRes.body.inviteUrl).searchParams.get('token');
+      const rawToken = new URL(inviteRes.body.inviteLink).searchParams.get('token');
 
-      // Public inspection endpoint test
-      const inspectRes = await request(app).get(`/api/invitations/${rawToken}`);
-      expect(inspectRes.status).toBe(200);
-      expect(inspectRes.body.email).toBe(inviteEmail);
-      expect(inspectRes.body.role).toBe('REVIEWER');
-      expect(inspectRes.body.workspace.id).toBe(workspaceA.id);
+      // Preview endpoint returns ONLY workspaceName, role, email
+      const previewRes = await request(app).get(
+        `/api/invitations/preview?token=${encodeURIComponent(rawToken)}`
+      );
+      expect(previewRes.status).toBe(200);
+      expect(Object.keys(previewRes.body).sort()).toEqual([
+        'email',
+        'role',
+        'workspaceName',
+      ]);
+      expect(previewRes.body).toEqual({
+        workspaceName: workspaceA.name,
+        role: 'REVIEWER',
+        email: inviteEmail,
+      });
 
-      // Accept invitation without Authorization header (public)
+      const workspaceCountBefore = await prisma.workspace.count();
+
       const acceptRes = await request(app)
         .post('/api/invitations/accept')
         .send({
@@ -257,7 +411,11 @@ describe('Step 6: Invitations and Members Endpoints', () => {
       expect(acceptRes.body.workspace.role).toBe('REVIEWER');
       expect(typeof acceptRes.body.accessToken).toBe('string');
 
-      // Check refresh cookie
+      // No new workspace row may be created
+      const workspaceCountAfter = await prisma.workspace.count();
+      expect(workspaceCountAfter).toBe(workspaceCountBefore);
+
+      // Check httpOnly refresh cookie
       const cookies = acceptRes.headers['set-cookie'];
       expect(cookies).toBeDefined();
       const refreshCookieHeader = cookies.find((c) =>
@@ -265,15 +423,16 @@ describe('Step 6: Invitations and Members Endpoints', () => {
       );
       expect(refreshCookieHeader).toBeDefined();
       expect(refreshCookieHeader).toContain('Path=/api/auth');
+      expect(refreshCookieHeader).toContain('HttpOnly');
 
-      // Verify in DB that invitation is marked accepted
+      // Verify invitation accepted in DB
       const tokenHash = hashToken(rawToken);
       const dbInvite = await prisma.invitation.findUnique({
         where: { tokenHash },
       });
       expect(dbInvite.acceptedAt).not.toBeNull();
 
-      // Verify membership exists
+      // Verify membership belongs to Admin's workspace
       const dbMembership = await prisma.membership.findFirst({
         where: {
           user: { email: inviteEmail },
@@ -283,14 +442,36 @@ describe('Step 6: Invitations and Members Endpoints', () => {
       expect(dbMembership).not.toBeNull();
       expect(dbMembership.role).toBe('REVIEWER');
 
-      // Check password hashed with bcrypt cost 12
+      // Verify password hashed with bcrypt cost 12
       const dbUser = await prisma.user.findUnique({
         where: { email: inviteEmail },
       });
-      expect(dbUser.passwordHash.startsWith('$2a$12$') || dbUser.passwordHash.startsWith('$2b$12$')).toBe(true);
+      expect(
+        dbUser.passwordHash.startsWith('$2a$12$') ||
+          dbUser.passwordHash.startsWith('$2b$12$')
+      ).toBe(true);
+
+      // Verify AuditEvent invitation.accepted was written
+      const acceptedAudit = await prisma.auditEvent.findFirst({
+        where: {
+          workspaceId: workspaceA.id,
+          entityId: dbInvite.id,
+          action: 'invitation.accepted',
+        },
+      });
+      expect(acceptedAudit).not.toBeNull();
+      expect(acceptedAudit.actorId).toBe(dbUser.id);
+
+      // Preview on used token returns generic 404
+      const usedPreviewRes = await request(app).get(
+        `/api/invitations/preview?token=${encodeURIComponent(rawToken)}`
+      );
+      expect(usedPreviewRes.status).toBe(404);
+      expect(usedPreviewRes.body.error.code).toBe('NOT_FOUND');
     });
 
     it('rejects reuse of accepted invitation with 409 CONFLICT', async () => {
+      delete process.env.RESEND_API_KEY;
       const inviteEmail = `step6-accept-reuse-${uniqueId}@brandcheck.io`;
       const inviteRes = await request(app)
         .post('/api/invitations')
@@ -299,9 +480,8 @@ describe('Step 6: Invitations and Members Endpoints', () => {
           email: inviteEmail,
           role: 'CREATOR',
         });
-      const rawToken = new URL(inviteRes.body.inviteUrl).searchParams.get('token');
+      const rawToken = new URL(inviteRes.body.inviteLink).searchParams.get('token');
 
-      // First accept succeeds
       const firstRes = await request(app)
         .post('/api/invitations/accept')
         .send({
@@ -311,7 +491,6 @@ describe('Step 6: Invitations and Members Endpoints', () => {
         });
       expect(firstRes.status).toBe(200);
 
-      // Second accept with same token must fail
       const secondRes = await request(app)
         .post('/api/invitations/accept')
         .send({
@@ -328,7 +507,7 @@ describe('Step 6: Invitations and Members Endpoints', () => {
       });
     });
 
-    it('rejects expired invitation with 400 VALIDATION_ERROR', async () => {
+    it('rejects expired invitation on accept (400) and preview (generic 404)', async () => {
       const rawToken = 'expired-token-raw-test-' + uniqueId;
       const tokenHash = hashToken(rawToken);
 
@@ -338,11 +517,17 @@ describe('Step 6: Invitations and Members Endpoints', () => {
           email: `step6-expired-${uniqueId}@brandcheck.io`,
           role: 'CREATOR',
           tokenHash,
-          expiresAt: new Date(Date.now() - 10000), // Expired in past
+          expiresAt: new Date(Date.now() - 10000),
         },
       });
 
-      const res = await request(app)
+      const previewRes = await request(app).get(
+        `/api/invitations/preview?token=${encodeURIComponent(rawToken)}`
+      );
+      expect(previewRes.status).toBe(404);
+      expect(previewRes.body.error.code).toBe('NOT_FOUND');
+
+      const acceptRes = await request(app)
         .post('/api/invitations/accept')
         .send({
           token: rawToken,
@@ -350,8 +535,8 @@ describe('Step 6: Invitations and Members Endpoints', () => {
           password: 'Password123!',
         });
 
-      expect(res.status).toBe(400);
-      expect(res.body).toEqual({
+      expect(acceptRes.status).toBe(400);
+      expect(acceptRes.body).toEqual({
         error: {
           code: 'VALIDATION_ERROR',
           message: 'Invitation has expired',
@@ -359,7 +544,13 @@ describe('Step 6: Invitations and Members Endpoints', () => {
       });
     });
 
-    it('rejects non-existent token with 404 NOT_FOUND', async () => {
+    it('rejects non-existent token with generic 404 on preview and 404 on accept', async () => {
+      const previewRes = await request(app).get(
+        '/api/invitations/preview?token=non-existent-token-xyz-12345'
+      );
+      expect(previewRes.status).toBe(404);
+      expect(previewRes.body.error.code).toBe('NOT_FOUND');
+
       const res = await request(app)
         .post('/api/invitations/accept')
         .send({
@@ -377,8 +568,8 @@ describe('Step 6: Invitations and Members Endpoints', () => {
       });
     });
 
-    it('existing user accepts invitation to another workspace with correct password', async () => {
-      // Invite adminAUser (who already exists) to workspaceB
+    it('returns 409 CONFLICT if invited email already has an account instead of creating a duplicate', async () => {
+      delete process.env.RESEND_API_KEY;
       const inviteRes = await request(app)
         .post('/api/invitations')
         .set('Authorization', `Bearer ${adminBToken}`)
@@ -387,37 +578,50 @@ describe('Step 6: Invitations and Members Endpoints', () => {
           role: 'REVIEWER',
         });
       expect(inviteRes.status).toBe(201);
-      const rawToken = new URL(inviteRes.body.inviteUrl).searchParams.get('token');
+      const rawToken = new URL(inviteRes.body.inviteLink).searchParams.get('token');
 
-      // Wrong password attempt
-      const wrongPassRes = await request(app)
+      const userCountBefore = await prisma.user.count({
+        where: { email: adminAUser.email },
+      });
+
+      const acceptRes = await request(app)
         .post('/api/invitations/accept')
         .send({
           token: rawToken,
-          name: 'Any Name',
-          password: 'WrongPassword999!',
-        });
-      expect(wrongPassRes.status).toBe(401);
-      expect(wrongPassRes.body.error.code).toBe('UNAUTHENTICATED');
-
-      // Correct password attempt
-      const correctRes = await request(app)
-        .post('/api/invitations/accept')
-        .send({
-          token: rawToken,
-          name: 'Admin A Name Should Not Change',
+          name: 'Duplicate Attempt',
           password: 'AdminPassword123!',
         });
-      expect(correctRes.status).toBe(200);
-      expect(correctRes.body.user.email).toBe(adminAUser.email);
-      expect(correctRes.body.workspace.id).toBe(workspaceB.id);
-      expect(correctRes.body.workspace.role).toBe('REVIEWER');
 
-      // Verify user's original name was preserved in DB
-      const dbUser = await prisma.user.findUnique({
-        where: { id: adminAUser.id },
+      expect(acceptRes.status).toBe(409);
+      expect(acceptRes.body.error.code).toBe('CONFLICT');
+
+      const userCountAfter = await prisma.user.count({
+        where: { email: adminAUser.email },
       });
-      expect(dbUser.name).toBe('Admin A User');
+      expect(userCountAfter).toBe(userCountBefore);
+    });
+  });
+
+  describe('Strict Rate Limit on Invitation Routes', () => {
+    it('enforces 10 requests per 15 minutes per IP and returns 429 RATE_LIMITED on the 11th request', async () => {
+      const rateLimitedApp = express();
+      rateLimitedApp.use('/api/invitations', createInvitationLimiter(10), (_req, res) => {
+        res.status(200).json({ ok: true });
+      });
+
+      for (let i = 0; i < 10; i++) {
+        const res = await request(rateLimitedApp).get('/api/invitations/preview');
+        expect(res.status).toBe(200);
+      }
+
+      const blockedRes = await request(rateLimitedApp).get('/api/invitations/preview');
+      expect(blockedRes.status).toBe(429);
+      expect(blockedRes.body).toEqual({
+        error: {
+          code: 'RATE_LIMITED',
+          message: 'Too many invitation requests, please try again later',
+        },
+      });
     });
   });
 
@@ -429,9 +633,8 @@ describe('Step 6: Invitations and Members Endpoints', () => {
 
       expect(res.status).toBe(200);
       expect(Array.isArray(res.body)).toBe(true);
-      expect(res.body.length).toBeGreaterThanOrEqual(2); // Admin A + Creator A
+      expect(res.body.length).toBeGreaterThanOrEqual(2);
 
-      // Check structure
       const member = res.body.find((m) => m.user.email === adminAUser.email);
       expect(member).toBeDefined();
       expect(member.role).toBe('ADMIN');
@@ -447,7 +650,6 @@ describe('Step 6: Invitations and Members Endpoints', () => {
       const hasAdminB = res.body.some(
         (m) => m.user.email === adminBUser.email
       );
-      // Admin B is in Workspace B only
       expect(hasAdminB).toBe(false);
     });
 
