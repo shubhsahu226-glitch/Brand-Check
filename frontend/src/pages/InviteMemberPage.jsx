@@ -7,6 +7,7 @@ import {
   UserPlus,
   ArrowLeft,
   CheckCircle2,
+  AlertTriangle,
   Copy,
   Check,
   Loader2,
@@ -28,6 +29,7 @@ const inviteSchema = z.object({
 export default function InviteMemberPage() {
   const { currentWorkspace } = useAuth();
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState(null);
   const [sentInvitation, setSentInvitation] = useState(null);
   const [copied, setCopied] = useState(false);
 
@@ -46,6 +48,9 @@ export default function InviteMemberPage() {
 
   const onSubmit = async (data) => {
     setIsSubmitting(true);
+    setSubmitError(null);
+    setCopied(false);
+
     try {
       const res = await api.post('/invitations', {
         email: data.email,
@@ -54,14 +59,15 @@ export default function InviteMemberPage() {
 
       const payload = res.data?.data || res.data;
       const invitation = payload.invitation || payload;
-      const inviteUrl = payload.inviteUrl;
-
+      const inviteLink = payload.inviteLink || payload.inviteUrl || '';
       setSentInvitation({
         email: invitation.email,
         role: invitation.role,
-        inviteUrl,
+        expiresAt: invitation.expiresAt,
+        inviteLink,
       });
-      toast.success(`Invitation sent to ${data.email}!`);
+
+      toast.success('Invitation link generated!');
       reset();
     } catch (error) {
       const msg =
@@ -69,18 +75,22 @@ export default function InviteMemberPage() {
         error.response?.data?.message ||
         error.message ||
         'Failed to send invitation';
+      setSubmitError(msg);
       toast.error(msg);
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleCopyLink = () => {
-    if (sentInvitation?.inviteUrl) {
-      navigator.clipboard.writeText(sentInvitation.inviteUrl);
+  const handleCopyLink = async () => {
+    if (!sentInvitation?.inviteLink) return;
+    try {
+      await navigator.clipboard.writeText(sentInvitation.inviteLink);
       setCopied(true);
       toast.success('Invitation link copied to clipboard!');
       setTimeout(() => setCopied(false), 2500);
+    } catch (_err) {
+      toast.error('Unable to copy automatically. Please copy the link manually.');
     }
   };
 
@@ -100,46 +110,57 @@ export default function InviteMemberPage() {
         <h1 className="text-2xl font-extrabold tracking-tight text-[#0f140f]">Invite Team Member</h1>
         <p className="mt-1.5 text-sm text-slate-600">
           Invite a collaborator to join{' '}
-          <strong className="text-[#0f140f]">{currentWorkspace?.name}</strong>.
+          <strong className="text-[#0f140f]">{currentWorkspace?.name || 'your workspace'}</strong>.
         </p>
 
         {sentInvitation ? (
           <div className="mt-8 rounded-2xl border border-[#d8e6db] bg-[#eef5ee] p-6">
             <div className="flex items-start gap-3">
-              <CheckCircle2 className="mt-0.5 h-5 w-5 text-[#1c3822] shrink-0" />
+              <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-[#1c3822]" />
               <div className="space-y-1">
-                <h3 className="font-bold text-[#1c3822]">Invitation Sent Successfully!</h3>
+                <h3 className="font-bold text-[#1c3822]">Invitation link generated</h3>
                 <p className="text-sm text-[#2d5034]">
-                  An invitation email has been dispatched to{' '}
+                  Share this link with{' '}
                   <strong className="font-semibold text-[#1c3822]">{sentInvitation.email}</strong>{' '}
-                  as a <span className="font-bold uppercase">{sentInvitation.role}</span>.
+                  to join as a <span className="font-bold uppercase">{sentInvitation.role}</span>.
                 </p>
               </div>
             </div>
 
             <div className="mt-5 rounded-xl border border-[#d8e6db] bg-white p-3.5">
               <p className="text-xs font-medium text-slate-500">Direct Invitation Link:</p>
-              <div className="mt-1.5 flex items-center gap-2">
-                <input
-                  readOnly
-                  value={sentInvitation.inviteUrl}
-                  className="w-full bg-transparent font-mono text-xs text-[#0f140f] outline-none select-all"
-                />
-                <button
-                  type="button"
-                  onClick={handleCopyLink}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#0f140f] px-3.5 py-1.5 text-xs font-bold text-[#d4ff32] transition hover:bg-[#1a231b]"
-                >
-                  {copied ? <Check size={14} /> : <Copy size={14} />}
-                  <span>{copied ? 'Copied' : 'Copy Link'}</span>
-                </button>
-              </div>
+              {sentInvitation.inviteLink ? (
+                <div className="mt-1.5 flex items-center gap-2">
+                  <input
+                    readOnly
+                    aria-label="Direct Invitation Link"
+                    value={sentInvitation.inviteLink}
+                    className="w-full bg-transparent font-mono text-xs text-[#0f140f] outline-none select-all"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleCopyLink}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#0f140f] px-3.5 py-1.5 text-xs font-bold text-[#d4ff32] transition hover:bg-[#1a231b]"
+                  >
+                    {copied ? <Check size={14} /> : <Copy size={14} />}
+                    <span>{copied ? 'Copied' : 'Copy Link'}</span>
+                  </button>
+                </div>
+              ) : (
+                <p className="mt-1.5 text-xs font-medium text-slate-500">
+                  No invitation link was returned. Please try creating a new invitation.
+                </p>
+              )}
             </div>
 
             <div className="mt-6 flex flex-wrap gap-3">
               <button
                 type="button"
-                onClick={() => setSentInvitation(null)}
+                onClick={() => {
+                  setSentInvitation(null);
+                  setSubmitError(null);
+                  setCopied(false);
+                }}
                 className="rounded-xl bg-[#0f140f] px-4 py-2.5 text-xs font-bold text-[#d4ff32] shadow-xs hover:bg-[#1a231b]"
               >
                 Invite Another Member
@@ -154,6 +175,16 @@ export default function InviteMemberPage() {
           </div>
         ) : (
           <form className="mt-7 space-y-6" onSubmit={handleSubmit(onSubmit)} noValidate>
+            {submitError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2.5 rounded-xl border border-[#f07153]/40 bg-[#fef2ee] p-3.5 text-xs font-medium text-[#9a3412]"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#f07153]" />
+                <span>{submitError}</span>
+              </div>
+            )}
+
             <div>
               <label htmlFor="invite-email" className="block text-sm font-semibold text-[#0f140f]">
                 Email Address
@@ -171,7 +202,7 @@ export default function InviteMemberPage() {
                 />
               </div>
               {errors.email && (
-                <p className="mt-1 text-xs text-[#f07153] font-medium">{errors.email.message}</p>
+                <p className="mt-1 text-xs font-medium text-[#f07153]">{errors.email.message}</p>
               )}
             </div>
 
@@ -182,7 +213,7 @@ export default function InviteMemberPage() {
               </p>
 
               <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                <label className="relative flex cursor-pointer rounded-2xl border border-[#e4e8dc] bg-white p-4 shadow-xs transition hover:border-[#0f140f] focus-within:border-[#0f140f] has-[:checked]:border-[#0f140f] has-[:checked]:ring-1 has-[:checked]:ring-[#0f140f] has-[:checked]:bg-[#fbfcf8]">
+                <label className="relative flex cursor-pointer rounded-2xl border border-[#e4e8dc] bg-white p-4 shadow-xs transition hover:border-[#0f140f] focus-within:border-[#0f140f] has-[:checked]:border-[#0f140f] has-[:checked]:bg-[#fbfcf8] has-[:checked]:ring-1 has-[:checked]:ring-[#0f140f]">
                   <input
                     type="radio"
                     value="CREATOR"
@@ -195,14 +226,14 @@ export default function InviteMemberPage() {
                     </span>
                     <div>
                       <p className="text-sm font-bold text-[#0f140f]">Creator</p>
-                      <p className="mt-0.5 text-xs text-slate-500 leading-normal">
+                      <p className="mt-0.5 text-xs leading-normal text-slate-500">
                         Drafts content, runs brand checks, and addresses reviewer findings.
                       </p>
                     </div>
                   </div>
                 </label>
 
-                <label className="relative flex cursor-pointer rounded-2xl border border-[#e4e8dc] bg-white p-4 shadow-xs transition hover:border-[#0f140f] focus-within:border-[#0f140f] has-[:checked]:border-[#0f140f] has-[:checked]:ring-1 has-[:checked]:ring-[#0f140f] has-[:checked]:bg-[#fbfcf8]">
+                <label className="relative flex cursor-pointer rounded-2xl border border-[#e4e8dc] bg-white p-4 shadow-xs transition hover:border-[#0f140f] focus-within:border-[#0f140f] has-[:checked]:border-[#0f140f] has-[:checked]:bg-[#fbfcf8] has-[:checked]:ring-1 has-[:checked]:ring-[#0f140f]">
                   <input
                     type="radio"
                     value="REVIEWER"
@@ -215,7 +246,7 @@ export default function InviteMemberPage() {
                     </span>
                     <div>
                       <p className="text-sm font-bold text-[#0f140f]">Reviewer</p>
-                      <p className="mt-0.5 text-xs text-slate-500 leading-normal">
+                      <p className="mt-0.5 text-xs leading-normal text-slate-500">
                         Reviews queue drafts, verifies brand compliance, and approves publishing.
                       </p>
                     </div>
@@ -223,14 +254,14 @@ export default function InviteMemberPage() {
                 </label>
               </div>
               {errors.role && (
-                <p className="mt-1 text-xs text-[#f07153] font-medium">{errors.role.message}</p>
+                <p className="mt-1 text-xs font-medium text-[#f07153]">{errors.role.message}</p>
               )}
             </div>
 
             <div className="rounded-2xl border border-[#e4e8dc] bg-[#fbfcf8] p-4 text-xs text-slate-600">
-              <span className="font-bold text-[#0f140f]">Note:</span> Invitations include a
-              secure one-time link valid for 7 days. If Resend credentials are not configured
-              locally, the invite link will be shown directly above.
+              <span className="font-bold text-[#0f140f]">Note:</span> Sending an invitation
+              generates a secure one-time link valid for 7 days that you can copy and share
+              directly.
             </div>
 
             <button

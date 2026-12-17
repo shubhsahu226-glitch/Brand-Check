@@ -23,7 +23,7 @@ export default function LoginDrawer({ isOpen, onClose }) {
   const tokenParam = searchParams.get('token') || '';
 
   const defaultRedirect = tokenParam
-    ? `/invite/accept?token=${encodeURIComponent(tokenParam)}`
+    ? `/accept-invitation?token=${encodeURIComponent(tokenParam)}`
     : location.state?.from?.pathname || '/dashboard';
 
   const {

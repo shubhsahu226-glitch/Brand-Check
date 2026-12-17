@@ -24,66 +24,84 @@ const acceptSchema = z
     path: ['confirmPassword'],
   });
 
+function getRoleDashboardPath(role) {
+  if (role === 'ADMIN') return '/dashboard/admin';
+  if (role === 'REVIEWER') return '/dashboard/reviewer';
+  return '/dashboard/creator';
+}
+
 export default function AcceptInvitePage() {
   const [searchParams] = useSearchParams();
-  const token = searchParams.get('token');
+  const token = (searchParams.get('token') || '').trim();
   const navigate = useNavigate();
 
-  const { user, setSession } = useAuth();
+  const { setSession } = useAuth();
   const [invitation, setInvitation] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const [previewError, setPreviewError] = useState(null);
+  const [submitError, setSubmitError] = useState(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const {
     register,
     handleSubmit,
-    setValue,
     formState: { errors },
   } = useForm({
     resolver: zodResolver(acceptSchema),
     defaultValues: {
-      name: user?.name || '',
+      name: '',
       password: '',
       confirmPassword: '',
     },
   });
 
   useEffect(() => {
-    if (user?.name) {
-      setValue('name', user.name);
-    }
-  }, [user, setValue]);
-
-  useEffect(() => {
     if (!token) {
-      setError('Missing invitation token. Please check your invitation email or link.');
+      setPreviewError('Missing invitation token. Please check your invitation email or link.');
       setLoading(false);
       return;
     }
 
-    async function fetchInvitation() {
+    let cancelled = false;
+
+    async function fetchPreview() {
       try {
         setLoading(true);
-        const res = await api.get(`/invitations/${encodeURIComponent(token)}`);
+        setPreviewError(null);
+        const res = await api.get(`/invitations/preview?token=${encodeURIComponent(token)}`);
         const data = res.data?.data || res.data;
-        setInvitation(data);
+        if (!cancelled) {
+          if (!data || !data.workspaceName || !data.role || !data.email) {
+            setPreviewError('Invitation details could not be loaded.');
+          } else {
+            setInvitation(data);
+          }
+        }
       } catch (err) {
-        const message =
-          err.response?.data?.error?.message ||
-          err.response?.data?.message ||
-          'Invalid or expired invitation link';
-        setError(message);
+        if (!cancelled) {
+          const message =
+            err.response?.data?.error?.message ||
+            err.response?.data?.message ||
+            'This invitation link is invalid, expired, or has already been used.';
+          setPreviewError(message);
+        }
       } finally {
-        setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+        }
       }
     }
 
-    fetchInvitation();
+    fetchPreview();
+    return () => {
+      cancelled = true;
+    };
   }, [token]);
 
   const onSubmit = async (data) => {
     setIsSubmitting(true);
+    setSubmitError(null);
+
     try {
       const res = await api.post('/invitations/accept', {
         token,
@@ -101,16 +119,16 @@ export default function AcceptInvitePage() {
       });
 
       toast.success(
-        `Successfully joined ${joinedWorkspace.name} as ${joinedWorkspace.role}!`
+        `Joined ${joinedWorkspace.name} as ${joinedWorkspace.role}!`
       );
-      navigate('/dashboard', { replace: true });
+      navigate(getRoleDashboardPath(joinedWorkspace.role), { replace: true });
     } catch (err) {
       const msg =
         err.response?.data?.error?.message ||
         err.response?.data?.message ||
         'Failed to accept invitation';
+      setSubmitError(msg);
       toast.error(msg);
-      setError(msg);
     } finally {
       setIsSubmitting(false);
     }
@@ -125,26 +143,28 @@ export default function AcceptInvitePage() {
     );
   }
 
-  if (error || !invitation) {
+  if (previewError || !invitation) {
     return (
       <div className="mx-auto max-w-md rounded-3xl border border-[#f07153]/30 bg-white p-7 text-center shadow-xs sm:p-9">
         <div className="mx-auto mb-4 grid h-12 w-12 place-items-center rounded-2xl bg-[#fef2ee] text-[#f07153]">
           <AlertTriangle size={24} />
         </div>
-        <h1 className="text-xl font-bold text-[#0f140f]">Invitation Error</h1>
-        <p className="mt-2 text-sm text-slate-600">{error || 'This invitation is not valid.'}</p>
+        <h1 className="text-xl font-bold text-[#0f140f]">Invalid or Expired Invitation</h1>
+        <p className="mt-2 text-sm text-slate-600">
+          {previewError || 'This invitation link is invalid, expired, or has already been used.'}
+        </p>
         <div className="mt-6 flex justify-center gap-3">
           <NavLink
             to="/?login=true"
-            className="inline-flex items-center gap-2 rounded-xl border border-[#e4e8dc] bg-white px-4 py-2.5 text-xs font-semibold text-[#0f140f] hover:bg-[#fbfcf8]"
+            className="inline-flex items-center gap-2 rounded-xl bg-[#0f140f] px-5 py-2.5 text-xs font-bold text-[#d4ff32] transition hover:bg-[#1a231b]"
           >
-            Log in
+            Go to Login
           </NavLink>
           <NavLink
             to="/"
-            className="inline-flex items-center gap-2 rounded-xl bg-[#0f140f] px-4 py-2.5 text-xs font-bold text-[#d4ff32] hover:bg-[#1a231b]"
+            className="inline-flex items-center gap-2 rounded-xl border border-[#e4e8dc] bg-white px-4 py-2.5 text-xs font-semibold text-[#0f140f] hover:bg-[#fbfcf8]"
           >
-            Go to Home
+            Back to Home
           </NavLink>
         </div>
       </div>
@@ -162,27 +182,39 @@ export default function AcceptInvitePage() {
       </span>
 
       <h1 className="mt-3 text-2xl font-extrabold tracking-tight text-[#0f140f]">
-        Join {invitation.workspace?.name}
+        Join {invitation.workspaceName} as {invitation.role}
       </h1>
       <p className="mt-2 text-sm text-slate-600">
-        You've been invited to join this workspace as a{' '}
-        <strong className="text-[#0f140f] uppercase font-bold">
-          {invitation.role}
-        </strong>
-        .
+        Create your account details below to accept your invitation and join{' '}
+        <strong className="font-semibold text-[#0f140f]">{invitation.workspaceName}</strong>.
       </p>
 
       <div className="mt-4 rounded-xl border border-[#e4e8dc] bg-[#fbfcf8] p-3.5 text-xs text-slate-600">
-        Invitation sent to:{' '}
+        Invitation for:{' '}
         <strong className="font-semibold text-[#0f140f]">{invitation.email}</strong>
       </div>
+
+      {submitError && (
+        <div
+          role="alert"
+          className="mt-4 rounded-xl border border-[#f07153]/40 bg-[#fef2ee] p-3.5 text-xs text-[#9a3412]"
+        >
+          <p className="font-semibold">{submitError}</p>
+          <NavLink
+            to={`/?login=true&email=${encodeURIComponent(invitation.email)}`}
+            className="mt-2 inline-block font-bold text-[#0f140f] underline"
+          >
+            Go to Login
+          </NavLink>
+        </div>
+      )}
 
       <form className="mt-6 space-y-4" onSubmit={handleSubmit(onSubmit)} noValidate>
         <div>
           <label className="block text-sm font-semibold text-[#0f140f]">
             Full Name
             <input
-              className="mt-1 w-full rounded-xl border border-[#e4e8dc] bg-white py-2.5 px-3.5 text-sm text-[#0f140f] placeholder-slate-400 outline-none transition focus:border-[#0f140f] focus:ring-2 focus:ring-[#d4ff32]/30"
+              className="mt-1 w-full rounded-xl border border-[#e4e8dc] bg-white px-3.5 py-2.5 text-sm text-[#0f140f] placeholder-slate-400 outline-none transition focus:border-[#0f140f] focus:ring-2 focus:ring-[#d4ff32]/30"
               type="text"
               autoComplete="name"
               placeholder="e.g. Jane Doe"
@@ -190,7 +222,7 @@ export default function AcceptInvitePage() {
             />
           </label>
           {errors.name && (
-            <p className="mt-1 text-xs text-[#f07153] font-medium">{errors.name.message}</p>
+            <p className="mt-1 text-xs font-medium text-[#f07153]">{errors.name.message}</p>
           )}
         </div>
 
@@ -198,15 +230,15 @@ export default function AcceptInvitePage() {
           <label className="block text-sm font-semibold text-[#0f140f]">
             Password
             <input
-              className="mt-1 w-full rounded-xl border border-[#e4e8dc] bg-white py-2.5 px-3.5 text-sm text-[#0f140f] placeholder-slate-400 outline-none transition focus:border-[#0f140f] focus:ring-2 focus:ring-[#d4ff32]/30"
+              className="mt-1 w-full rounded-xl border border-[#e4e8dc] bg-white px-3.5 py-2.5 text-sm text-[#0f140f] placeholder-slate-400 outline-none transition focus:border-[#0f140f] focus:ring-2 focus:ring-[#d4ff32]/30"
               type="password"
               autoComplete="new-password"
-              placeholder="••••••••"
+              placeholder="Minimum 8 characters"
               {...register('password')}
             />
           </label>
           {errors.password && (
-            <p className="mt-1 text-xs text-[#f07153] font-medium">{errors.password.message}</p>
+            <p className="mt-1 text-xs font-medium text-[#f07153]">{errors.password.message}</p>
           )}
         </div>
 
@@ -214,7 +246,7 @@ export default function AcceptInvitePage() {
           <label className="block text-sm font-semibold text-[#0f140f]">
             Confirm Password
             <input
-              className="mt-1 w-full rounded-xl border border-[#e4e8dc] bg-white py-2.5 px-3.5 text-sm text-[#0f140f] placeholder-slate-400 outline-none transition focus:border-[#0f140f] focus:ring-2 focus:ring-[#d4ff32]/30"
+              className="mt-1 w-full rounded-xl border border-[#e4e8dc] bg-white px-3.5 py-2.5 text-sm text-[#0f140f] placeholder-slate-400 outline-none transition focus:border-[#0f140f] focus:ring-2 focus:ring-[#d4ff32]/30"
               type="password"
               autoComplete="new-password"
               placeholder="••••••••"
@@ -222,7 +254,7 @@ export default function AcceptInvitePage() {
             />
           </label>
           {errors.confirmPassword && (
-            <p className="mt-1 text-xs text-[#f07153] font-medium">
+            <p className="mt-1 text-xs font-medium text-[#f07153]">
               {errors.confirmPassword.message}
             </p>
           )}
@@ -240,7 +272,7 @@ export default function AcceptInvitePage() {
             </>
           ) : (
             <>
-              <span>Accept & Join as {invitation.role}</span>
+              <span>Join {invitation.workspaceName} as {invitation.role}</span>
               <ArrowRight size={16} />
             </>
           )}

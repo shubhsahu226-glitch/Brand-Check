@@ -70,7 +70,7 @@ export default function SignupPage() {
 
       if (result.success) {
         if (tokenParam) {
-          navigate(`/invite/accept?token=${encodeURIComponent(tokenParam)}`);
+          navigate(`/accept-invitation?token=${encodeURIComponent(tokenParam)}`);
         } else {
           navigate('/dashboard/admin');
         }
