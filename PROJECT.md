@@ -151,9 +151,15 @@ BrandCheck must never automatically publish content or silently rewrite a creato
 - `GET /api/workspaces/current`: Returns current workspace details and member count.
 - `GET /api/workspaces/members`: Returns workspace member list (and pending invitations for admins).
 - `PATCH /api/workspaces/members/:id/role`: Admin-only. Updates member role (`ADMIN`, `CREATOR`, `REVIEWER`). Protects against self-demotion if the user is the sole admin.
-- `POST /api/invitations`: Admin-only. Invites an email with role `CREATOR` or `REVIEWER`, creates 7-day secure token, sends email via Resend, and returns `{ invitation, inviteUrl }`.
-- `GET /api/invitations/:token`: Public. Inspects invitation validity, workspace name, invited email, role, and expiration.
-- `POST /api/invitations/accept`: Authenticated or Public. Accepts invitation by token, creates user if registering, joins workspace with invited role, marks invitation `ACCEPTED`.
+- `POST /api/invitations`: Admin-only (rate-limited: 10 per 15 min per IP). Invites an email with role `CREATOR` or `REVIEWER`, creates 7-day single-use sha256-hashed token, writes `invitation.created` `AuditEvent`, sends email via Resend after DB commit, and always returns `{ invitation, inviteLink, emailStatus }` (`inviteLink = FRONTEND_URL + "/accept-invitation?token=" + rawToken`).
+- `GET /api/invitations/preview?token=...`: Public. Returns only `{ workspaceName, role, email }` for valid pending tokens, and generic `404` for invalid, expired, or already-accepted tokens.
+- `GET /api/invitations/:token`: Legacy public alias to inspect invitation validity.
+- `POST /api/invitations/accept`: Public. Accepts `{ token, name, password }`, validates single-use unexpired token, returns `409` if email already has an account, creates user (`bcryptjs` cost 12) + membership in the invitation's workspace (never creates a new workspace) + `invitation.accepted` `AuditEvent` in one transaction, and issues access token + `httpOnly` refresh cookie.
+
+### Required Invitation Environment Variables
+- `RESEND_API_KEY`: Resend API key for transactional invitation delivery (falls back gracefully with `emailStatus: { state: "failed", reason }` if absent or failing).
+- `MAIL_FROM`: Verified sender address for Resend (e.g. `BrandCheck <onboarding@resend.dev>`).
+- `FRONTEND_URL`: Base frontend URL used to build `inviteLink` (`FRONTEND_URL/accept-invitation?token=...`).
 
 ### AI Service APIs (`/ai`)
 - `GET /ai/health`: Unauthenticated probe returning service health, OpenAI configuration status, and model parameters (`LLM_MODEL_FAST`, `LLM_MODEL_REVIEW`, `EMBEDDING_MODEL`).
